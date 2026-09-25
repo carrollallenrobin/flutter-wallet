@@ -1,0 +1,52 @@
+# This file configures the analyzer, which statically analyzes Dart code to
+# check for errors, warnings, and lints.
+#
+# The issues identified by the analyzer are surfaced in the UI of Dart-enabled
+# IDEs (https://dart.dev/tools#ides-and-editors). The analyzer can also be
+# invoked from the command line by running `flutter analyze`.
+
+# The following line activates a set of recommended lints for Flutter apps,
+# packages, and plugins designed to encourage good coding practices.
+include: package:flutter_lints/flutter.yaml
+
+# 行宽放宽到 200（默认 80）。
+# 本项目大量字段用行尾中文注释逐个说明，80 宽会把注释算进限制，
+# 导致声明从类型和名字中间断开（final Bip44Coins \n coin; // ...），可读性反而变差。
+# 120 能把这类断行降到 0；再放宽到 200 是为了让嵌套 widget 的构造调用少拆几层。
+# 代价是 diff 的横向跨度变大——改一行里的几个字符，review 时要在一条长行上找差异。
+#
+# 改这个值必须全量重跑 `dart format lib test` 并一起提交：配置与代码不一致时
+# CI 的 `dart format --set-exit-if-changed` 会整仓报红，而且报的是「文件需要格式化」，
+# 不会告诉你根因是宽度配置刚被人改过。
+formatter:
+  page_width: 200
+
+linter:
+  # The lint rules applied to this project can be customized in the
+  # section below to disable rules from the `package:flutter_lints/flutter.yaml`
+  # included above or to enable additional rules. A list of all available lints
+  # and their documentation is published at https://dart.dev/lints.
+  #
+  # Instead of disabling a lint rule for the entire project in the
+  # section below, it can also be suppressed for a single line of code
+  # or a specific dart file by using the `// ignore: name_of_lint` and
+  # `// ignore_for_file: name_of_lint` syntax on the line or in the file
+  # producing the lint.
+  rules:
+    # avoid_print: false  # Uncomment to disable the `avoid_print` rule
+    # prefer_single_quotes: true  # Uncomment to enable the `prefer_single_quotes` rule
+
+# 只分析 Dart 源码：构建产物与各平台原生工程目录不参与静态检查。
+# （Flutter 3.47 的 pub get 会自动补这段，这里保留并归位到文件末尾。）
+analyzer:
+  exclude:
+    - build/**
+    - android/**
+    - ios/**
+    - web/**
+    - windows/**
+    - macos/**
+    - linux/**
+
+# Additional information about this file can be found at
+# https://dart.dev/guides/language/analysis-options
