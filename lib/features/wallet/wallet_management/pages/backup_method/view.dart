@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../../../core/interaction/single_flight_gate.dart';
 import '../../../../../core/responsive/screen_adapter.dart';
 import '../../../../../core/theme/app_colors.dart';
 import '../../../../../providers/modules/wallet/wallet_provider.dart';
@@ -10,23 +11,46 @@ import 'package:wallet_core/wallet_core.dart';
 import '../../widgets/panel/view.dart';
 import '../../../../../core/navigation/panel_routes.dart';
 import '../cloud_backup/view.dart';
-import '../../../../../widgets/single_flight_button.dart';
 import '../manual_backup/view.dart';
 import 'logic.dart';
 import '../../../../../enums/backup_choice.dart';
 
 /// 备份步骤一：选择备份方式（手动备份 / 云备份），并显示各方式的备份状态。
-class BackupMethodPage extends ConsumerWidget {
+class BackupMethodPage extends ConsumerStatefulWidget {
   const BackupMethodPage({super.key, required this.wallet});
 
   final Wallet wallet;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<BackupMethodPage> createState() => _BackupMethodPageState();
+}
+
+class _BackupMethodPageState extends ConsumerState<BackupMethodPage> {
+  /// 两张卡片共用的一把锁。
+  ///
+  /// 原先是每张卡片各包一个 `SingleFlightButton`，也就是各有一把锁：挡得住「同一张
+  /// 连点两下」，挡不住「点完手动备份紧接着点云备份」——两次点击落在不同的锁上，
+  /// 于是需知弹窗和云备份页一起出来，叠在一起。选哪种方式是**同一个**动作的两个选项，
+  /// 该共用一把锁（与导出私钥页的链卡片、以及「按钮和回车共用同一个 gate」同理）。
+  final _selectMethodGate = SingleFlightGate();
+
+  void _selectMethod(BackupChoice choice) => _selectMethodGate.run(() => _openBackupFlow(choice), onStateChanged: _rebuildIfMounted);
+
+  void _rebuildIfMounted() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final wallet = widget.wallet;
     // 监听列表拿最新备份状态，备份完成返回本页时实时刷新。
     final wallets = ref.watch(walletListProvider);
     final current = wallets.firstWhere((w) => w.id == wallet.id, orElse: () => wallet);
     final methods = current.backupMethods;
+
+    // 手动备份要先弹「备份需知」再 push，这段 await 里**两张**卡片都必须锁住，
+    // 否则会叠两层需知弹窗，或者需知弹窗底下又压进来一个云备份页。
+    VoidCallback? onTapOf(BackupChoice choice) => _selectMethodGate.isRunning ? null : () => _selectMethod(choice);
 
     return PanelPage(
       title: '选择备份方式',
@@ -34,21 +58,13 @@ class BackupMethodPage extends ConsumerWidget {
       child: ListView(
         padding: EdgeInsets.all(16.s),
         children: [
-          // 手动备份要先弹「备份需知」再 push，这段 await 里卡片必须锁住，
-          // 否则连点两下会叠两层需知弹窗、确认后 push 两个备份页。
-          SingleFlightButton(
-            onPressed: () => _onSelect(context, BackupChoice.manual),
-            builder: (context, onPressed, _) => _MethodCard(icon: Icons.edit_note, title: '手动备份', subtitle: '抄写助记词并离线保存，安全性最高', backedUp: methods.contains(BackupMethod.manual), onTap: onPressed),
-          ),
-          SingleFlightButton(
-            onPressed: () => _onSelect(context, BackupChoice.cloud),
-            builder: (context, onPressed, _) => _MethodCard(
-              icon: Icons.cloud_upload_outlined,
-              title: '云备份',
-              subtitle: BackupMethodLogic.cloudSubtitle(),
-              backedUp: methods.contains(BackupMethodLogic.cloudMethod()),
-              onTap: onPressed,
-            ),
+          _MethodCard(icon: Icons.edit_note, title: '手动备份', subtitle: '抄写助记词并离线保存，安全性最高', backedUp: methods.contains(BackupMethod.manual), onTap: onTapOf(BackupChoice.manual)),
+          _MethodCard(
+            icon: Icons.cloud_upload_outlined,
+            title: '云备份',
+            subtitle: BackupMethodLogic.cloudSubtitle(),
+            backedUp: methods.contains(BackupMethodLogic.cloudMethod()),
+            onTap: onTapOf(BackupChoice.cloud),
           ),
         ],
       ),
@@ -56,14 +72,14 @@ class BackupMethodPage extends ConsumerWidget {
   }
 
   /// 选择备份方式后进入步骤二：手动备份需先弹出「备份需知」警告确认。
-  Future<void> _onSelect(BuildContext context, BackupChoice choice) async {
+  Future<void> _openBackupFlow(BackupChoice choice) async {
     if (choice == BackupChoice.manual) {
       final confirmed = await _showManualBackupNotice(context);
-      if (confirmed != true || !context.mounted) return;
+      if (confirmed != true || !mounted) return;
     }
     final Widget page = switch (choice) {
-      BackupChoice.manual => ManualBackupPage(wallet: wallet),
-      BackupChoice.cloud => CloudBackupPage(wallet: wallet),
+      BackupChoice.manual => ManualBackupPage(wallet: widget.wallet),
+      BackupChoice.cloud => CloudBackupPage(wallet: widget.wallet),
     };
     // await 到备份页关闭为止，整个子流程期间入口都锁着。
     await Navigator.of(context).push(panelSlideRoute(page));
@@ -202,7 +218,8 @@ class _MethodCard extends StatelessWidget {
   /// 该方式是否已完成备份：已备份显示绿色「已备份」，否则红色「未备份」。
   final bool backedUp;
 
-  /// 可空：选择后要先弹需知再跳转，这段等待里由 [SingleFlightButton] 递 null 锁住卡片。
+  /// 可空：选择后要先弹需知再跳转，这段等待里由页面递 null 进来锁住卡片，
+  /// 原样交给 [InkWell] 变成禁用态。不要写成 `onTap ?? () {}`——那会把禁用态吃掉。
   final VoidCallback? onTap;
 
   @override

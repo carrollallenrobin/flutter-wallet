@@ -58,6 +58,12 @@ sui-testnet、aptos-testnet），见 `packages/wallet_core/lib/src/chains/chain_
 - **非按钮入口**（`TextField.onSubmitted`、`GestureDetector`）没有 `onPressed: null` 可用，
   直接持有一个 `SingleFlightGate`（`lib/core/interaction/single_flight_gate.dart`）。
   同一个提交动作的按钮和回车**必须共用同一个 gate 实例**，各写一个 bool 就会漏。
+- **多个入口通向同一个流程时**（一列链卡片都进同一道安全码闸门、几张方式卡片二选一），
+  页面持有**一个** `SingleFlightGate`，所有入口共用，各自的 `onTap` 写成
+  `gate.isRunning ? null : () => ...`。**不要**给每个入口各包一个 `SingleFlightButton`：
+  那是每个入口一把锁，挡得住「同一张连点两下」，挡不住「点完这张紧接着点那张」。
+  判断标准是流程，不是控件——互斥的选项算同一个动作。
+  正例 `export_private_key/view.dart`、`backup_method/view.dart`。
 - **手写标志位时**：`setState(标志 = true)` 必须在**第一个 await 之前**，并在函数首行
   `if (标志) return`；每条提前返回的分支都要复位，否则按钮永久卡死。
   正例 `lib/features/wallet/send/confirm/view.dart`，反例是 `manual_backup` 改之前的写法。
