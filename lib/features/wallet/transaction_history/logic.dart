@@ -40,32 +40,54 @@ List<TransactionRecord> sortByTimeDescending(Iterable<TransactionRecord> records
 ///
 /// 「以新为准」是给远程合并用的——链上查回来的状态一定比本地广播时记下的更权威。
 /// 但 [submittedAt] 保留本地的：本机知道自己何时按下发送，远程只知道打包时刻。
+///
+/// **例外：原生币口径的记录不得改写一笔已知的代币转账。** 一笔 ERC-20 转账在
+/// Etherscan 上有两副面孔，哈希相同：`tokentx` 里是「5 USDC 转给收款人」，`txlist`
+/// 里是包着它的那次合约调用——「0 ETH 转给代币合约」。两者撞在同一个 identity 上，
+/// 谁后到谁赢；而它们各翻各的页、`tokentx` 的索引还常常慢半拍，后到的完全可能是
+/// `txlist` 那条。照单全收的话，历史里这笔转账就成了「0 ETH → 合约地址」。
+///
+/// 所以遇到「已有的是代币、新来的是原生币」时，「转的是什么、给谁、多少」保留已有的，
+/// 只收下新记录里属于**整笔交易**的事实：状态、手续费、区块、上链时刻。状态尤其要收——
+/// 失败的代币转账不产生 Transfer 事件，压根不会出现在 `tokentx` 里，`txlist` 是唯一
+/// 能告诉我们「这笔失败了」的来源。
+///
+/// 这条规则与到达顺序无关：反过来「已有的是原生币、新来的是代币」走的是照常覆盖，
+/// 结果同样是代币那一面留下。
 List<TransactionRecord> mergeTransactions(Iterable<TransactionRecord> existing, Iterable<TransactionRecord> incoming, {int maximum = maximumTransactionHistoryCount}) {
   final merged = {for (final record in existing) record.identity: record};
   for (final fresh in incoming) {
     final local = merged[fresh.identity];
+    if (local == null) {
+      merged[fresh.identity] = fresh;
+      continue;
+    }
+
+    // 已有的是代币转账、新来的却是原生币口径：新来的只是外层那次合约调用，
+    // 它的金额 / 收款方 / 符号描述的不是这笔转账本身。
+    final isNativeEnvelopeOfKnownTokenTransfer = !local.isNativeCoin && fresh.isNativeCoin;
+
     // 把 fresh 叠在 local 上，而不是逐字段手搓一个新记录——手搓过一次就漏了
     // validUntilBlock，往后每加一个字段都要再漏一次。copyWith 的「给了才换」正好
     // 是这里要的语义：远程给得出的字段以远程为准，远程给不出的（validUntilBlock
     // 只有本机广播时知道）保留本地的，而不是被 null 抹掉。
-    merged[fresh.identity] = local == null
-        ? fresh
-        : local.copyWith(
-            transactionHash: fresh.transactionHash,
-            walletId: fresh.walletId,
-            chainId: fresh.chainId,
-            tokenIdentifier: fresh.tokenIdentifier,
-            symbol: fresh.symbol,
-            fromAddress: fresh.fromAddress,
-            toAddress: fresh.toAddress,
-            amount: fresh.amount,
-            validUntilBlock: fresh.validUntilBlock,
-            feeAmount: fresh.feeAmount,
-            blockNumber: fresh.blockNumber,
-            confirmedAt: fresh.confirmedAt,
-            status: fresh.status,
-            direction: fresh.direction,
-          );
+    // 同一语义顺带表达了上面那条例外：不想被覆盖的字段传 null 即可。
+    merged[fresh.identity] = local.copyWith(
+      transactionHash: fresh.transactionHash,
+      walletId: fresh.walletId,
+      chainId: fresh.chainId,
+      tokenIdentifier: fresh.tokenIdentifier,
+      symbol: isNativeEnvelopeOfKnownTokenTransfer ? null : fresh.symbol,
+      fromAddress: isNativeEnvelopeOfKnownTokenTransfer ? null : fresh.fromAddress,
+      toAddress: isNativeEnvelopeOfKnownTokenTransfer ? null : fresh.toAddress,
+      amount: isNativeEnvelopeOfKnownTokenTransfer ? null : fresh.amount,
+      direction: isNativeEnvelopeOfKnownTokenTransfer ? null : fresh.direction,
+      validUntilBlock: fresh.validUntilBlock,
+      feeAmount: fresh.feeAmount,
+      blockNumber: fresh.blockNumber,
+      confirmedAt: fresh.confirmedAt,
+      status: fresh.status,
+    );
   }
   return List.unmodifiable(sortByTimeDescending(merged.values).take(maximum));
 }

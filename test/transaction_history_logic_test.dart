@@ -92,6 +92,72 @@ void main() {
       expect(merged, hasLength(2));
     });
 
+    group('同一哈希的代币转账与它外层的合约调用', () {
+      // 一笔 ERC-20 转账在 Etherscan 上有两条、哈希相同：tokentx 里的转账本身，
+      // 以及 txlist 里包着它的那次合约调用（0 ETH → 代币合约）。
+      const tokenContract = '0xcontract';
+      final tokenTransfer = _record(hash: '0xaa', symbol: 'USDC', tokenIdentifier: tokenContract, validUntilBlock: 12345).copyWith(toAddress: '0xrecipient', amount: '5');
+      final contractCall = _record(hash: '0xaa', status: TransactionStatus.confirmed, feeAmount: '0.001', blockNumber: 999).copyWith(toAddress: tokenContract, amount: '0');
+
+      test('外层调用后到：不改写这笔转账转的是什么、给谁、多少', () {
+        // 曾经的行为：整条被盖成「0 ETH → 代币合约」，用户看到的是一笔不认识的交易。
+        final merged = mergeTransactions([tokenTransfer], [contractCall]).single;
+
+        expect(merged.tokenIdentifier, tokenContract);
+        expect(merged.symbol, 'USDC');
+        expect(merged.amount, '5');
+        expect(merged.toAddress, '0xrecipient');
+      });
+
+      test('外层调用后到：整笔交易层面的事实照收', () {
+        final merged = mergeTransactions([tokenTransfer], [contractCall]).single;
+
+        expect(merged.status, TransactionStatus.confirmed);
+        expect(merged.feeAmount, '0.001');
+        expect(merged.blockNumber, 999);
+        expect(merged.validUntilBlock, 12345, reason: '远程给不出的字段仍保留本地的');
+      });
+
+      test('失败状态必须收下——失败的代币转账只会出现在 txlist 里', () {
+        // 失败的转账不产生 Transfer 事件，tokentx 里压根没有它。挡掉这条状态，
+        // 这笔记录就会永远停在「确认中」。
+        final failedCall = contractCall.copyWith(status: TransactionStatus.failed);
+
+        final merged = mergeTransactions([tokenTransfer], [failedCall]).single;
+
+        expect(merged.status, TransactionStatus.failed);
+        expect(merged.amount, '5');
+      });
+
+      test('与到达顺序无关：外层调用先到，转账本身后到，留下的仍是转账', () {
+        final merged = mergeTransactions([contractCall], [tokenTransfer]).single;
+
+        expect(merged.tokenIdentifier, tokenContract);
+        expect(merged.symbol, 'USDC');
+        expect(merged.amount, '5');
+        expect(merged.toAddress, '0xrecipient');
+      });
+
+      test('同一批里两条都在时也一样，不依赖批内先后', () {
+        for (final batch in [
+          [contractCall, tokenTransfer],
+          [tokenTransfer, contractCall],
+        ]) {
+          final merged = mergeTransactions(const [], batch).single;
+
+          expect(merged.symbol, 'USDC');
+          expect(merged.amount, '5');
+          expect(merged.toAddress, '0xrecipient');
+        }
+      });
+
+      test('两条都是原生币时照常以新为准——例外只针对「代币被原生币改写」', () {
+        final merged = mergeTransactions([_record(hash: '0xaa').copyWith(amount: '1')], [_record(hash: '0xaa').copyWith(amount: '2')]).single;
+
+        expect(merged.amount, '2');
+      });
+    });
+
     test('超出上限时丢弃最旧的', () {
       final existing = [for (var index = 0; index < 5; index++) _record(hash: '0x$index', submittedAt: DateTime(2026, 9, index + 1))];
 

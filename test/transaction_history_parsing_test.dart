@@ -1,7 +1,9 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wallet_core/chains.dart';
 import 'package:wallet/domain/transaction_record.dart';
+import 'package:wallet/features/wallet/transaction_history/logic.dart';
 import 'package:wallet/services/history/bitcoin_transaction_history_service.dart';
+import 'package:wallet/services/history/chain_transaction_history_service.dart';
 import 'package:wallet/services/history/evm_transaction_history_service.dart';
 import 'package:wallet/services/history/solana_transaction_history_service.dart';
 import 'package:wallet/services/history/tron_transaction_history_service.dart';
@@ -128,6 +130,50 @@ void main() {
 
       expect(full.nextCursor, '4');
       expect(partial.nextCursor, isNull);
+    });
+
+    test('代币转账的两副面孔分两页到达时，合并后仍是那笔代币转账', () {
+      // txlist 与 tokentx 用同一个页码各翻各的，同一笔交易完全可能落在不同页上。
+      // 这里用真实的解析结果走一遍合并，守的是「解析出的两条确实撞在同一个 identity 上、
+      // 而合并没有让外层调用赢」——只测合并规则的话，解析哪天改了键就测不出来。
+      const tokenContract = '0xCCCC000000000000000000000000000000000003';
+      final tokenTransferEntry = <String, dynamic>{
+        'hash': '0xhash',
+        'from': own,
+        'to': other,
+        'value': '5000000', // 6 位精度 => 5
+        'timeStamp': '1757894400',
+        'blockNumber': '8000001',
+        'tokenDecimal': '6',
+        'tokenSymbol': 'USDC',
+        'contractAddress': tokenContract,
+      };
+      // 同一个哈希在 txlist 里的样子：0 ETH 打给代币合约。
+      final contractCallEntry = {...nativeEntry(to: tokenContract), 'value': '0'};
+
+      TransactionHistoryPage pageOf({List<dynamic> native = const [], List<dynamic> token = const []}) =>
+          parseEtherscanPage(nativeResults: native, tokenResults: token, chain: chain, address: own, walletId: _wallet, page: 1, limit: 25);
+
+      final tokenPage = pageOf(token: [tokenTransferEntry]);
+      final contractCallPage = pageOf(native: [contractCallEntry]);
+
+      for (final arrival in [
+        [tokenPage, contractCallPage],
+        [contractCallPage, tokenPage],
+      ]) {
+        var history = const <TransactionRecord>[];
+        for (final page in arrival) {
+          history = mergeTransactions(history, page.records);
+        }
+
+        final record = history.single;
+        expect(record.symbol, 'USDC');
+        expect(record.amount, '5');
+        expect(record.toAddress, other);
+        expect(record.tokenIdentifier, tokenContract);
+        // 手续费只有 txlist 那条带着（本例的 tokentx 条目没给 gas 字段），应当被收下。
+        expect(record.feeAmount, '0.000021');
+      }
     });
   });
 
