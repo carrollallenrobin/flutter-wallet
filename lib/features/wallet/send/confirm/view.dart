@@ -48,17 +48,37 @@ class SendConfirmPage extends ConsumerStatefulWidget {
 class _SendConfirmPageState extends ConsumerState<SendConfirmPage> {
   bool _submitting = false;
 
+  /// 本页的这笔交易是否已经广播成功。**只会从 false 变 true，不会复位。**
+  ///
+  /// 与 [_submitting] 不是一回事：那个是「请求在途」，失败了要放开让人重试；
+  /// 这个是「钱已经出去了」，此后本页永远不许再发一次——正常情况下页面随即被结果页
+  /// 替换掉，这个标志只在跳转没成、人还留在这一页时才真正起作用。
+  bool _hasBroadcast = false;
+
   /// 当前选择的网络费档位，默认「普通」。
   FeeSpeed _feeSpeed = FeeSpeed.defaultSpeed;
 
   Future<void> _submit() async {
+    if (_submitting || _hasBroadcast) return;
     final wallet = ref.read(activeWalletProvider);
     final from = wallet?.addressFor(widget.asset.chain);
     if (wallet == null || from == null) return;
 
+    // 广播之后的记账要用它，而不是 `ref`：广播是不可撤销的，这一页却可能在等待期间
+    // 被卸载（见下方 PopScope 的注释），卸载后的 `ref` 一碰就抛。容器的寿命是整个 App，
+    // 交易一旦发出去，账就一定记得下来。必须在 await 之前取——之后 context 可能已经失效。
+    final container = ProviderScope.containerOf(context, listen: false);
+
     setState(() => _submitting = true);
+
+    // —— 第一段：广播。只有这一段的失败才叫「发送失败」 —— //
+    //
+    // try 刻意只包住广播这一个调用。曾经它一路包到跳转结果页为止，于是广播**之后**
+    // 任何一步抛异常（记账、跳转）都会掉进同一个 catch，弹出「发送失败」并把按钮放开——
+    // 而此时钱已经转出去了。用户看到失败自然会再点一次，那就是两笔。
+    final TransferResult result;
     try {
-      final result = await ref
+      result = await ref
           .read(walletServiceProvider)
           .sendTransaction(
             SendTransactionRequest(
@@ -72,11 +92,34 @@ class _SendConfirmPageState extends ConsumerState<SendConfirmPage> {
             ),
             wallet,
           );
-      if (!mounted) return; // 确保当前 Widget 仍然存在于页面树（未被销毁）
-      // 记入「最近使用」，供下次发送时快速选择。
-      ref.read(recentAddressesProvider.notifier).record(widget.asset.chain.id, widget.toAddress);
-      // 记入交易历史。金额取链上实际发出的值——MAX 扣费后可能小于用户输入。
-      ref
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _submitting = false);
+      // 统一转为 Exception 后，优先透传异常文案；其余给通用文案。
+      final reason = switch (e) {
+        UnsupportedError(:final message) => message ?? '该链转账暂未支持',
+        FormatException(:final message) => message,
+        Exception _ => '发送失败：${_stripExceptionPrefix(e.toString())}',
+        _ => '发送失败，请稍后重试',
+      };
+      AppToast.show(context, reason);
+      return;
+    }
+
+    // —— 第二段：记账。交易已经发出去了，**不看 mounted**，各步互不牵连 —— //
+    //
+    // 不看 mounted：页面在等待期间被卸载的话，钱已经转出，历史里却没有这笔、余额也不
+    // 刷新。Aptos 没有远程历史可补，那笔就永久查不到了；Solana 则丢掉 validUntilBlock，
+    // 日后判不出过期。mounted 只该管第三段的跳转。
+    //
+    // 各步互不牵连：「最近使用」记不上，不该连累交易历史也记不上。
+
+    // 记入「最近使用」，供下次发送时快速选择。
+    _runAfterBroadcast('记入最近使用地址', () => container.read(recentAddressesProvider.notifier).record(widget.asset.chain.id, widget.toAddress));
+    // 记入交易历史。金额取链上实际发出的值——MAX 扣费后可能小于用户输入。
+    _runAfterBroadcast(
+      '记入交易历史',
+      () => container
           .read(transactionHistoryProvider.notifier)
           .record(
             TransactionRecord(
@@ -93,13 +136,27 @@ class _SendConfirmPageState extends ConsumerState<SendConfirmPage> {
               validUntilBlock: result.validUntilBlock,
               status: result.status,
             ),
-          );
-      // 交易提交后余额可能变化，按惯例整体刷新（代币转账还会动原生币——扣了 gas）。
-      ref.invalidate(balanceProvider);
-      ref.invalidate(chainTokenBalancesProvider);
+          ),
+    );
+    // 交易提交后余额可能变化，按惯例整体刷新（代币转账还会动原生币——扣了 gas）。
+    _runAfterBroadcast('刷新余额', () {
+      container.invalidate(balanceProvider);
+      container.invalidate(chainTokenBalancesProvider);
+    });
+
+    // —— 第三段：跳转。账记完了才轮到 mounted —— //
+    if (!mounted) return;
+    // 先把「已广播」落到页面状态上，再去跳转：万一跳转没成、人还留在这一页，
+    // 发送键也必须是死的。同时放开返回——提交已经结束，不该再把人困在这里。
+    setState(() {
+      _hasBroadcast = true;
+      _submitting = false;
+    });
+    final didOpenResultPage = _runAfterBroadcast(
+      '跳转结果页',
       // 用结果页替换掉确认页，防止返回到确认页重复提交；
       // 结果页自身禁用返回手势，「完成」按钮直接 go 回首页，不会退回中间步骤。
-      context.pushReplacement(
+      () => context.pushReplacement(
         AppRoute.sendResult,
         extra: SendResultArgs(
           asset: widget.asset,
@@ -108,18 +165,24 @@ class _SendConfirmPageState extends ConsumerState<SendConfirmPage> {
           amount: result.sentAmount,
           txHash: result.hash,
         ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _submitting = false);
-      // 统一转为 Exception 后，优先透传异常文案；其余给通用文案。
-      final reason = switch (e) {
-        UnsupportedError(:final message) => message ?? '该链转账暂未支持',
-        FormatException(:final message) => message,
-        Exception _ => '发送失败：${_stripExceptionPrefix(e.toString())}',
-        _ => '发送失败，请稍后重试',
-      };
-      AppToast.show(context, reason);
+      ),
+    );
+    // 结果页没打开，也要让用户知道这笔**发出去了**——沉默会被当成失败。
+    if (!didOpenResultPage && mounted) AppToast.show(context, '交易已发出，可在交易记录中查看');
+  }
+
+  /// 执行一步「广播成功之后」的善后，返回它是否做成了。
+  ///
+  /// 这里的异常**绝不能**上抛成「发送失败」：交易已经在链上了，善后没做成是我们的
+  /// 问题，不是这笔交易的问题。但也不静默吞掉——交给 [FlutterError.reportError]，
+  /// 崩溃上报里看得到是哪一步、为什么。
+  bool _runAfterBroadcast(String step, void Function() action) {
+    try {
+      action();
+      return true;
+    } catch (error, stackTrace) {
+      FlutterError.reportError(FlutterErrorDetails(exception: error, stack: stackTrace, library: 'send_confirm', context: ErrorDescription('交易已广播，但善后步骤失败：$step')));
+      return false;
     }
   }
 
@@ -425,7 +488,7 @@ class _SendConfirmPageState extends ConsumerState<SendConfirmPage> {
       symbol: asset.chain.symbol,
       fiatPrice: price,
       currencySymbol: ref.watch(currencySymbolProvider),
-      enabled: !_submitting,
+      enabled: !_submitting && !_hasBroadcast,
     );
   }
 
@@ -451,108 +514,118 @@ class _SendConfirmPageState extends ConsumerState<SendConfirmPage> {
     // 不会发生的数字。
     final feePending = _feePendingForDeduction(asset, from);
 
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            // —— 顶部头部：返回箭头 + 标题 —— //
-            Row(
-              children: [
-                IconButton(icon: const Icon(Icons.arrow_back), tooltip: '返回', onPressed: _submitting ? null : () => Navigator.of(context).maybePop()),
-                Expanded(
-                  child: Text('确认发送', style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold)),
-                ),
-                SizedBox(width: 48.s),
-              ],
-            ),
-            Expanded(
-              child: SingleChildScrollView(
-                padding: EdgeInsets.fromLTRB(24.s, 8.s, 24.s, 24.s),
-                child: Column(
-                  children: [
-                    // —— 资产标识 + 发送金额 —— //
-                    AssetIcon(symbol: asset.symbol, tokenLogoUrl: widget.tokenLogoUrl, chainSymbol: asset.chain.symbol, chainLogoUrl: widget.chainLogoUrl, size: 48.s),
-                    SizedBox(height: 12.s),
-                    Text(
-                      // 刻意不走 formatTokenAmount：这是即将上链的金额，
-                      // 用户必须能核对到最后一位，截断会藏掉真正要发出去的数。
-                      '$sendable ${asset.symbol}',
-                      style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
-                    ),
-                    SizedBox(height: 4.s),
-                    Text(asset.chain.name, style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
-                    // —— 全额转出：说明金额已扣除网络费用 —— //
-                    // 条件按「真的扣掉了」判，而不是「本次允许扣」：报价未就绪，
-                    // 以及 Tron 这类没有 gas 报价模型的链，sendable 会原样等于输入值，
-                    // 此时再说「已扣除网络费用」就是假话。
-                    if (_deductsFee && sendable != widget.amount) ...[
+    // 提交期间禁止离开本页。左上角的返回键早就禁用了，但 iOS 侧滑与 Android 返回键
+    // 不经过它——用户在广播的那几秒里退出去，就看不到结果页，也不知道这笔到底发没发。
+    // 只挡提交中这一段：平时照常可返回，广播有了结果（成或败）_submitting 复位也就放开了。
+    // 这是体验上的兜底，不是记账的保证：路由重定向之类的仍可能把页面摘掉，
+    // 所以 _submit 里的记账另有一层不依赖页面存活的保护。
+    return PopScope(
+      canPop: !_submitting,
+      child: Scaffold(
+        body: SafeArea(
+          child: Column(
+            children: [
+              // —— 顶部头部：返回箭头 + 标题 —— //
+              Row(
+                children: [
+                  IconButton(icon: const Icon(Icons.arrow_back), tooltip: '返回', onPressed: _submitting ? null : () => Navigator.of(context).maybePop()),
+                  Expanded(
+                    child: Text('确认发送', style: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold)),
+                  ),
+                  SizedBox(width: 48.s),
+                ],
+              ),
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: EdgeInsets.fromLTRB(24.s, 8.s, 24.s, 24.s),
+                  child: Column(
+                    children: [
+                      // —— 资产标识 + 发送金额 —— //
+                      AssetIcon(symbol: asset.symbol, tokenLogoUrl: widget.tokenLogoUrl, chainSymbol: asset.chain.symbol, chainLogoUrl: widget.chainLogoUrl, size: 48.s),
+                      SizedBox(height: 12.s),
+                      Text(
+                        // 刻意不走 formatTokenAmount：这是即将上链的金额，
+                        // 用户必须能核对到最后一位，截断会藏掉真正要发出去的数。
+                        '$sendable ${asset.symbol}',
+                        style: theme.textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
+                      ),
                       SizedBox(height: 4.s),
-                      Text(
-                        '全额转出：可用 ${widget.amount} ${asset.symbol}，已扣除预估网络费用',
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                      Text(asset.chain.name, style: theme.textTheme.bodyMedium?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+                      // —— 全额转出：说明金额已扣除网络费用 —— //
+                      // 条件按「真的扣掉了」判，而不是「本次允许扣」：报价未就绪，
+                      // 以及 Tron 这类没有 gas 报价模型的链，sendable 会原样等于输入值，
+                      // 此时再说「已扣除网络费用」就是假话。
+                      if (_deductsFee && sendable != widget.amount) ...[
+                        SizedBox(height: 4.s),
+                        Text(
+                          '全额转出：可用 ${widget.amount} ${asset.symbol}，已扣除预估网络费用',
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                        ),
+                      ],
+                      SizedBox(height: 24.s),
+                      // —— 明细卡片 —— //
+                      Container(
+                        padding: EdgeInsets.all(16.s),
+                        decoration: BoxDecoration(color: theme.colorScheme.surfaceContainerHighest, borderRadius: BorderRadius.circular(12.s)),
+                        child: Column(
+                          children: [
+                            _DetailRow(label: '发送方', value: from),
+                            SizedBox(height: 12.s),
+                            _DetailRow(label: '收款方', value: widget.toAddress),
+                            SizedBox(height: 12.s),
+                            _DetailRow(label: '网络', value: asset.chain.name),
+                            SizedBox(height: 12.s),
+                            _feeRow(asset, from),
+                          ],
+                        ),
+                      ),
+                      // —— 注定失败的转账（gas 不够 / 租金豁免不满足）：说明原因并禁用发送 —— //
+                      if (shortfall != null) ...[
+                        SizedBox(height: 16.s),
+                        Text(
+                          shortfall,
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
+                        ),
+                      ],
+                      // —— 全额转出但费用还没算出来：说明为什么发送键是灰的 —— //
+                      // 不给理由的禁用按钮会被当成卡死，用户只会反复点。
+                      if (feePending) ...[
+                        SizedBox(height: 16.s),
+                        Text(
+                          '正在估算网络费，稍候即可发送',
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                        ),
+                      ],
+                      // —— Tron 收款方未激活：会被额外扣一笔账户创建费 —— //
+                      // 用 tertiary 而不是 error：这不是错误，交易能成，只是要多花钱，
+                      // 但用户有权在按下发送前知道。
+                      if (activationNotice != null) ...[
+                        SizedBox(height: 16.s),
+                        Text(
+                          activationNotice,
+                          textAlign: TextAlign.center,
+                          style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.tertiary),
+                        ),
+                      ],
+                      SizedBox(height: 24.s),
+                      SizedBox(
+                        width: double.infinity,
+                        child: FilledButton(
+                          onPressed: _submitting || _hasBroadcast || shortfall != null || feePending ? null : _submit,
+                          // 「已发送」正常情况下只在转场那一瞬间露面；跳转没成时它是留在这一页的
+                          // 用户唯一看得到的事实——按钮是死的，是因为已经发出去了，不是卡住了。
+                          child: _submitting ? SizedBox(width: 18.s, height: 18.s, child: const CircularProgressIndicator(strokeWidth: 2)) : Text(_hasBroadcast ? '已发送' : '确认发送'),
+                        ),
                       ),
                     ],
-                    SizedBox(height: 24.s),
-                    // —— 明细卡片 —— //
-                    Container(
-                      padding: EdgeInsets.all(16.s),
-                      decoration: BoxDecoration(color: theme.colorScheme.surfaceContainerHighest, borderRadius: BorderRadius.circular(12.s)),
-                      child: Column(
-                        children: [
-                          _DetailRow(label: '发送方', value: from),
-                          SizedBox(height: 12.s),
-                          _DetailRow(label: '收款方', value: widget.toAddress),
-                          SizedBox(height: 12.s),
-                          _DetailRow(label: '网络', value: asset.chain.name),
-                          SizedBox(height: 12.s),
-                          _feeRow(asset, from),
-                        ],
-                      ),
-                    ),
-                    // —— 注定失败的转账（gas 不够 / 租金豁免不满足）：说明原因并禁用发送 —— //
-                    if (shortfall != null) ...[
-                      SizedBox(height: 16.s),
-                      Text(
-                        shortfall,
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
-                      ),
-                    ],
-                    // —— 全额转出但费用还没算出来：说明为什么发送键是灰的 —— //
-                    // 不给理由的禁用按钮会被当成卡死，用户只会反复点。
-                    if (feePending) ...[
-                      SizedBox(height: 16.s),
-                      Text(
-                        '正在估算网络费，稍候即可发送',
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
-                      ),
-                    ],
-                    // —— Tron 收款方未激活：会被额外扣一笔账户创建费 —— //
-                    // 用 tertiary 而不是 error：这不是错误，交易能成，只是要多花钱，
-                    // 但用户有权在按下发送前知道。
-                    if (activationNotice != null) ...[
-                      SizedBox(height: 16.s),
-                      Text(
-                        activationNotice,
-                        textAlign: TextAlign.center,
-                        style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.tertiary),
-                      ),
-                    ],
-                    SizedBox(height: 24.s),
-                    SizedBox(
-                      width: double.infinity,
-                      child: FilledButton(
-                        onPressed: _submitting || shortfall != null || feePending ? null : _submit,
-                        child: _submitting ? SizedBox(width: 18.s, height: 18.s, child: const CircularProgressIndicator(strokeWidth: 2)) : const Text('确认发送'),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
